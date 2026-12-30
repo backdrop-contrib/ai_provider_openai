@@ -124,6 +124,11 @@ class AIOpenAIAdapter extends AIAdapterBase {
         }, ARRAY_FILTER_USE_KEY);
         break;
 
+      case 'decision':
+        // The only model POST /v1/decisions accepts, per the Decisions guide.
+        $filtered = array_intersect_key($models, ['gpt-6-luna' => TRUE]);
+        break;
+
       default:
         $filtered = [];
         break;
@@ -269,6 +274,107 @@ class AIOpenAIAdapter extends AIAdapterBase {
       watchdog('ai_provider_openai', 'STT error: @message', ['@message' => $e->getMessage()], WATCHDOG_ERROR);
       throw $e;
     }
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public function decide(string $input, array $questions, string $model = '', array $context_extra = []): array {
+    if (empty($questions)) {
+      return [];
+    }
+    $decision_models = $this->getModelsByCapability('decision');
+    if ($model === '') {
+      $model = (string) array_key_first($decision_models);
+    }
+    // Models added by manual override answer through chat emulation.
+    if (!isset($decision_models[$model])) {
+      return parent::decide($input, $questions, $model, $context_extra);
+    }
+
+    [$question_map, $meta] = AIDecisionHelper::buildQuestions($questions);
+    [$state, $assets] = AIDecisionHelper::buildState($input, (array) ($context_extra['images'] ?? []));
+    $response = $this->makeRequest($this->baseUrl . '/decisions', [
+      'model' => $model,
+      'input' => $this->buildDecisionInput($state, $assets),
+      'questions' => $this->buildDecisionQuestions($question_map),
+    ], [], 'POST', 30);
+    $this->captureProviderUsage($response);
+    return AIDecisionHelper::parseAnswers(['answers' => $this->mapDecisionAnswers($response)], $meta);
+  }
+
+  /**
+   * Convert helper state and image assets to Decisions API input.
+   */
+  protected function buildDecisionInput($state, array $assets) {
+    if (!$assets) {
+      return $state;
+    }
+    $content = [];
+    foreach ($state as $name => $value) {
+      if (!isset($assets[$value])) {
+        $content[] = ['type' => 'input_text', 'text' => $value];
+        continue;
+      }
+      $mime = $assets[$value]['format'] === 'png' ? 'image/png' : 'image/jpeg';
+      // Prompts refer to images by name in backticks.
+      $content[] = ['type' => 'input_text', 'text' => 'Image `' . $name . '`:'];
+      $content[] = ['type' => 'input_image', 'image_url' => 'data:' . $mime . ';base64,' . $assets[$value]['data_base64']];
+    }
+    return [['role' => 'user', 'content' => $content]];
+  }
+
+  /**
+   * Convert helper questions to Decisions API questions.
+   */
+  protected function buildDecisionQuestions(array $question_map): array {
+    $result = [];
+    foreach ($question_map as $id => $question) {
+      $item = ['name' => (string) $id, 'instructions' => $question['instructions']];
+      if ($question['type'] === 'noul') {
+        $item['type'] = 'predicate';
+      }
+      elseif ($question['type'] === 'choice') {
+        $item['type'] = 'choice';
+        foreach ($question['criteria'] as $value => $description) {
+          $item['choices'][] = ['value' => (string) $value, 'description' => $description];
+        }
+      }
+      elseif ($question['type'] === 'score') {
+        $item['type'] = 'score';
+        foreach ($question['criteria'] as $label) {
+          $item['levels'][] = ['label' => $label];
+        }
+      }
+      else {
+        throw new \InvalidArgumentException('OpenAI decisions do not support ' . $question['type'] . ' questions.');
+      }
+      $result[] = $item;
+    }
+    return $result;
+  }
+
+  /**
+   * Key Decisions API answers the way AIDecisionHelper::parseAnswers() reads.
+   *
+   * Refused questions are left out, so parsing reports them as missing.
+   */
+  protected function mapDecisionAnswers(array $response): array {
+    $answers = [];
+    foreach ((array) ($response['answers'] ?? []) as $answer) {
+      if (!isset($answer['name'], $answer['type']) || $answer['type'] === 'refusal') {
+        continue;
+      }
+      if ($answer['type'] === 'predicate') {
+        if (isset($answer['probability'])) {
+          $answers[$answer['name']] = ['noul' => $answer['probability']];
+        }
+        continue;
+      }
+      $answer['probabilities'] = array_column((array) ($answer['probabilities'] ?? []), 'probability', 'value');
+      $answers[$answer['name']] = $answer;
+    }
+    return $answers;
   }
 
   /**
